@@ -4,7 +4,10 @@ from django.contrib.auth.models import AbstractBaseUser
 from django.contrib.auth.models import Group as AuthGroup
 from django.db import models
 from django.db.models import F
+from django.db.models import Q
 from django.db.models.functions import Lower
+
+from scim2_django.storage import ComparisonKey
 
 
 class CodeField(models.TextField):
@@ -12,6 +15,27 @@ class CodeField(models.TextField):
 
     def from_db_value(self, value, expression, connection):
         return None if value is None else value.upper()
+
+
+class ExactTextField(models.TextField):
+    """A text field telling the case apart on MariaDB too, whose default collation ignores it."""
+
+    def db_parameters(self, connection):
+        parameters = super().db_parameters(connection)
+        if connection.vendor == "mysql":
+            parameters["collation"] = "utf8mb4_nopad_bin"
+
+        return parameters
+
+
+def comparison_key(field):
+    """Return a unique generated field holding the comparison key of a field."""
+    return models.GeneratedField(
+        expression=ComparisonKey(field),
+        output_field=models.TextField(),
+        db_persist=True,
+        unique=True,
+    )
 
 
 class LooseTextField(models.Field):
@@ -25,6 +49,7 @@ class UserRecord(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4)
     external_id = models.TextField(null=True)
     user_name = models.TextField(unique=True)
+    user_name_key = comparison_key("user_name")
     display_name = models.TextField(null=True)
     title = models.TextField(null=True)
     nick_name = models.TextField(null=True)
@@ -172,6 +197,7 @@ class Person(models.Model):
 
     id = models.CharField(primary_key=True, max_length=64, default=uuid.uuid4)
     user_name = models.TextField()
+    user_name_key = comparison_key("user_name")
     serial = models.TextField(unique=True, null=True)
     data = models.JSONField(null=True)
     code = CodeField(null=True)
@@ -202,6 +228,7 @@ class Volunteer(models.Model):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4)
     user_name = models.TextField(unique=True)
+    user_name_key = comparison_key("user_name")
     active = models.BooleanField()
     version = models.PositiveIntegerField(default=1)
 
@@ -263,6 +290,7 @@ class Note(models.Model):
 class TaggedUser(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4)
     user_name = models.TextField(unique=True)
+    user_name_key = comparison_key("user_name")
     created = models.DateTimeField()
     last_modified = models.DateTimeField()
     version = models.PositiveIntegerField(default=1)
@@ -282,6 +310,7 @@ class Member(AbstractBaseUser):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4)
     email = models.EmailField(unique=True)
+    email_key = comparison_key("email")
     groups = models.ManyToManyField(GroupRecord, related_name="+")
 
     USERNAME_FIELD = "email"
@@ -292,6 +321,7 @@ class Guest(AbstractBaseUser):
     """A user model whose groups are those of django.contrib.auth, without a relation back."""
 
     name = models.TextField(unique=True)
+    name_key = comparison_key("name")
     groups = models.ManyToManyField("auth.Group", related_name="+")
 
     USERNAME_FIELD = "name"
@@ -312,6 +342,7 @@ class Twin(AbstractBaseUser):
     """A user model with two models beside it."""
 
     name = models.TextField(unique=True)
+    name_key = comparison_key("name")
 
     USERNAME_FIELD = "name"
 
@@ -341,6 +372,7 @@ class MailboxRecord(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4)
     display_name = models.TextField(null=True)
     owner = models.TextField(null=True)
+    owner_key = comparison_key("owner")
     owner_display = models.TextField(null=True)
     created = models.DateTimeField()
     last_modified = models.DateTimeField()
@@ -352,6 +384,7 @@ class MailboxAddressRecord(models.Model):
         MailboxRecord, on_delete=models.CASCADE, related_name="addresses"
     )
     value = models.TextField(null=True)
+    value_key = comparison_key("value")
     type = models.TextField(null=True)
 
     class Meta:
@@ -362,40 +395,7 @@ class MailboxAliasRecord(models.Model):
     mailbox = models.ForeignKey(
         MailboxRecord, on_delete=models.CASCADE, related_name="aliases"
     )
-    value = models.TextField()
-
-    class Meta:
-        ordering = ["id"]
-
-
-class SharedMailboxRecord(models.Model):
-    """A shared mailbox of the storage contract, in tables apart from the mailboxes."""
-
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
-    display_name = models.TextField(null=True)
-    owner = models.TextField(null=True)
-    owner_display = models.TextField(null=True)
-    created = models.DateTimeField()
-    last_modified = models.DateTimeField()
-    version = models.PositiveIntegerField(default=1)
-
-
-class SharedMailboxAddressRecord(models.Model):
-    mailbox = models.ForeignKey(
-        SharedMailboxRecord, on_delete=models.CASCADE, related_name="addresses"
-    )
-    value = models.TextField(null=True)
-    type = models.TextField(null=True)
-
-    class Meta:
-        ordering = ["id"]
-
-
-class SharedMailboxAliasRecord(models.Model):
-    mailbox = models.ForeignKey(
-        SharedMailboxRecord, on_delete=models.CASCADE, related_name="aliases"
-    )
-    value = models.TextField()
+    value = ExactTextField(unique=True)
 
     class Meta:
         ordering = ["id"]
@@ -408,27 +408,62 @@ class ProxyMailboxRecord(MailboxRecord):
         proxy = True
 
 
-class RoomRecord(MailboxRecord):
-    """A mailbox of a room, whose fields are those of a mailbox."""
+class MailboxListRecord(models.Model):
+    """Addresses of a mailbox in a unique column named as the one of the aliases."""
 
-    capacity = models.PositiveIntegerField(null=True)
-
-
-class OfficeRecord(MailboxRecord):
-    """A mailbox of an office, which can share its mailbox with a room."""
-
-    floor = models.PositiveIntegerField(null=True)
-
-
-class MailboxView(models.Model):
-    """The mailboxes, as a model of the same table that Django does not manage."""
-
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
-    display_name = models.TextField(null=True)
-    created = models.DateTimeField()
-    last_modified = models.DateTimeField()
-    version = models.PositiveIntegerField(default=1)
+    mailbox = models.ForeignKey(
+        MailboxRecord, on_delete=models.CASCADE, related_name="lists"
+    )
+    value = ExactTextField(unique=True)
+    value_key = comparison_key("value")
 
     class Meta:
-        managed = False
-        db_table = MailboxRecord._meta.db_table
+        ordering = ["id"]
+
+
+class Keyed(models.Model):
+    """A record whose fields are held, or not, by each kind of unique constraint."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    user_name = models.TextField(null=True)
+    user_name_key = models.GeneratedField(
+        expression=ComparisonKey("user_name"),
+        output_field=models.TextField(),
+        db_persist=True,
+    )
+    code = models.TextField(unique=True, null=True)
+    together = models.TextField(null=True)
+    constrained = models.TextField(null=True)
+    conditional = models.TextField(null=True)
+    loose = models.TextField(null=True)
+    keyed = models.TextField(null=True)
+    keyed_key = comparison_key("keyed")
+
+    class Meta:
+        unique_together = [("together",)]
+        constraints = [
+            models.UniqueConstraint(fields=["constrained"], name="keyed_constrained"),
+            models.UniqueConstraint(
+                fields=["conditional"],
+                condition=Q(conditional__isnull=False),
+                name="keyed_conditional",
+            ),
+        ]
+
+
+class Deferred(models.Model):
+    """A user whose external identifier is unique when the transaction commits, on PostgreSQL."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4)
+    user_name = models.TextField()
+    user_name_key = comparison_key("user_name")
+    external_id = models.TextField(null=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["external_id"],
+                name="deferred_external_id",
+                deferrable=models.Deferrable.DEFERRED,
+            ),
+        ]

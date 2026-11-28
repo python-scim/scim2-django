@@ -39,6 +39,8 @@ and Django models.
 
 .. autoclass:: scim2_django.storage.Link
 
+.. autoclass:: scim2_django.storage.ComparisonKey
+
 Users of django.contrib.auth
 ----------------------------
 
@@ -61,7 +63,8 @@ System checks
 With ``scim2_django`` in :setting:`INSTALLED_APPS`, the :doc:`system check framework
 <django:topics/checks>` checks the fields of every :class:`~scim2_django.storage.ResourceMapping`
 once the URLconf is loaded. A storage refuses to serve a mapping with errors, and raises
-:class:`~django.core.exceptions.ImproperlyConfigured`.
+:class:`~django.core.exceptions.ImproperlyConfigured`. It serves a mapping whose errors
+:setting:`SILENCED_SYSTEM_CHECKS` silences.
 
 The checks report the following errors and warnings:
 
@@ -112,6 +115,14 @@ The checks report the following errors and warnings:
    * - ``scim2_django.E012``
      - An attribute that clients never read, write-only or never returned, is unique. Refusing
        one of its values would tell that another resource holds it.
+   * - ``scim2_django.E013``
+     - A unique attribute that the storage writes has no unique constraint of the database. A
+       case exact attribute needs a unique field, ``unique_together`` or a
+       :class:`~django.db.models.UniqueConstraint` without condition on its field alone. An
+       attribute ignoring the case, such as ``userName``, needs a unique
+       :class:`~django.db.models.GeneratedField` of
+       :class:`~scim2_django.storage.ComparisonKey`. Silence this error if the constraint is
+       created otherwise, such as by a migration of the project.
    * - ``scim2_django.W001``
      - A string attribute that clients read is mapped to a text field that converts the values it
        reads, such as a field decrypting them. Filters and sorts compare the stored values, not

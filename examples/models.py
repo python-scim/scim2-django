@@ -6,12 +6,19 @@ from django.db import models
 
 from scim2_django.auth.models import AbstractGroupScim
 from scim2_django.auth.models import AbstractUserScim
+from scim2_django.storage import ComparisonKey
 
 
 class Account(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4)
     external_id = models.TextField(null=True)
     login = models.TextField(unique=True)
+    login_key = models.GeneratedField(
+        expression=ComparisonKey("login"),
+        output_field=models.TextField(),
+        db_persist=True,
+        unique=True,
+    )
     first_name = models.TextField(blank=True)
     last_name = models.TextField(blank=True)
     employee_number = models.TextField(blank=True)

@@ -1,6 +1,23 @@
 Changelog
 =========
 
+[Unreleased]
+------------
+
+Added
+^^^^^
+- :class:`~scim2_django.storage.ComparisonKey`, for a unique ``GeneratedField`` ignoring the case.
+
+Changed
+^^^^^^^
+- Needs scim2-server 0.11.0 or later.
+- Unique values rely on the unique constraints of the database, within a resource type.
+  ``manage.py check`` and the storage refuse a unique attribute without one (``E013``), the
+  ``userName`` of :mod:`django.contrib.auth` included: read
+  :doc:`how-to/serve-the-users-of-django`.
+- A ``409`` tells the attribute in conflict when its constraint is on its field, never the value.
+- The storage serves a mapping whose errors :setting:`SILENCED_SYSTEM_CHECKS` silences.
+
 [0.4.0] - 2026-11-28
 --------------------
 

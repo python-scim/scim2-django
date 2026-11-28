@@ -1,3 +1,4 @@
+from .key import ComparisonKey
 from .mapping import Attribute
 from .mapping import Computed
 from .mapping import Entry
@@ -9,6 +10,7 @@ from .storage import DjangoStorage
 
 __all__ = [
     "Attribute",
+    "ComparisonKey",
     "Computed",
     "DjangoStorage",
     "Entry",

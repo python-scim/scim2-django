@@ -44,6 +44,8 @@ from scim2_server.mapping.declaration import mutabilities as _mutabilities
 from scim2_server.mapping.declaration import never_returned as _never_returned
 from scim2_server.mapping.mapping import Problems
 
+from .key import ComparisonKey
+
 _MAPPINGS: "weakref.WeakSet[ResourceMapping]" = weakref.WeakSet()
 """The mappings created so far, which the system check validates."""
 
@@ -516,8 +518,16 @@ class ResourceMapping(core.ResourceMapping):
         return checks.Error(problem.message, obj=self, id=id)
 
     def _ready(self) -> None:
-        """Resolve the fields, raising when one does not fit its attribute."""
-        errors = [message for message in self.check() if message.is_serious()]
+        """Resolve the fields, raising when one does not fit its attribute.
+
+        An error that SILENCED_SYSTEM_CHECKS silences is accepted.
+        """
+        silenced = set(settings.SILENCED_SYSTEM_CHECKS)
+        errors = [
+            message
+            for message in self.check()
+            if message.is_serious() and message.id not in silenced
+        ]
         if errors:
             raise ImproperlyConfigured(
                 "\n".join(f"{self!r}: {error.msg}" for error in errors)
@@ -969,6 +979,69 @@ class ResourceMapping(core.ResourceMapping):
                 "scim2_django.E005",
             )
 
+        yield from self._check_unique()
+
+    def _check_unique(self) -> Problems:
+        """Refuse a unique attribute the storage writes, without a unique constraint of the database holding it.
+
+        The constraint of an attribute ignoring the case is on a GeneratedField
+        of its ComparisonKey. The one of a case exact attribute may also be on
+        its field.
+        """
+        for column in self._unique_columns():
+            if not column.writable:
+                continue
+
+            field: Any = column.field
+            keys = _key_fields(field)
+            held = keys if column.casefolded else [field, *keys]
+            if any(_constrained(holder) for holder in held):
+                continue
+
+            if column.casefolded:
+                needed = (
+                    f"a unique GeneratedField of ComparisonKey({field.name!r}) "
+                    f"in {field.model._meta.label}"
+                )
+            else:
+                needed = (
+                    f"a unique constraint on {field.model._meta.label}.{field.name}"
+                )
+
+            yield self._error(
+                f"{column.binding.urn!r} is unique, so it needs {needed}: "
+                "without it, two resources can hold the same value",
+                "scim2_django.E013",
+            )
+
+    def _unique_columns(self) -> list[_Column]:
+        """Return the columns of the unique attributes held by fields: of the record, of a record beside it, or of the entries of a Many."""
+        unique = self.unique_attributes()
+        columns = [
+            *self._columns.values(),
+            *(
+                column
+                for collection in self._all_collections()
+                if collection.owned
+                for column in collection.columns.values()
+            ),
+        ]
+        return [
+            column  # type: ignore[misc]
+            for column in columns
+            if column.binding.urn in unique and column.field is not None  # type: ignore[attr-defined]
+        ]
+
+    def _unique_targets(self) -> dict[tuple[str, str], AttributeBinding]:
+        """Return the unique attributes, by table and column of the fields whose unique constraint holds them."""
+        targets: dict[tuple[str, str], AttributeBinding] = {}
+        for column in self._unique_columns():
+            field: Any = column.field
+            for holder in [field, *_key_fields(field)]:
+                targets[holder.model._meta.db_table, holder.column] = column.binding
+
+        return targets
+
     def _check_version(self) -> Problems:
         """Refuse a version that is not an integer field of the record, and warn when it has no default."""
         if self.version is None:
@@ -1105,6 +1178,33 @@ class ResourceMapping(core.ResourceMapping):
             return bool(getattr(record, self._id.key) == value)
 
         return bool(getattr(record, self._id.key) == _exact_key(self._id, value))
+
+
+def _constrained(field: Any) -> bool:
+    """Tell whether a unique constraint of the database holds a field alone, without condition."""
+    if field.unique:
+        return True
+
+    meta = field.model._meta
+    return (field.name,) in meta.unique_together or any(
+        isinstance(constraint, models.UniqueConstraint)
+        and not constraint.expressions
+        and constraint.condition is None
+        and tuple(constraint.fields) == (field.name,)
+        for constraint in meta.constraints
+    )
+
+
+def _key_fields(field: Any) -> list[Any]:
+    """Return the generated fields of the model of a field that hold its ComparisonKey."""
+    return [
+        generated
+        for generated in field.model._meta.concrete_fields
+        if generated.generated
+        and isinstance(generated.expression, ComparisonKey)
+        and getattr(generated.expression.get_source_expressions()[0], "name", None)
+        == field.name
+    ]
 
 
 def _alias(binding: AttributeBinding) -> str:

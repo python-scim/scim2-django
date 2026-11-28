@@ -14,18 +14,23 @@ from django.db.models import TextField
 from django.db.models import Value
 from django.db.models.functions import Concat
 from scim2_models import URN
+from scim2_models import CaseExact
 from scim2_models import ComplexAttribute
 from scim2_models import Extension
 from scim2_models import Group
 from scim2_models import Mutability
 from scim2_models import Required
 from scim2_models import Resource
+from scim2_models import ResourceType
 from scim2_models import Returned
+from scim2_models import SearchRequest
 from scim2_models import Uniqueness
 from scim2_models import User
+from scim2_server.testing import Mailbox
 
 from scim2_django.storage import Attribute
 from scim2_django.storage import Computed
+from scim2_django.storage import DjangoStorage
 from scim2_django.storage import Entry
 from scim2_django.storage import Link
 from scim2_django.storage import Many
@@ -41,6 +46,7 @@ from .models import Coded
 from .models import Contractor
 from .models import Counted
 from .models import GroupRecord
+from .models import Keyed
 from .models import Locker
 from .models import Person
 from .models import TaggedUser
@@ -103,6 +109,15 @@ class Owned(Extension):
 
 OWNED = "urn:example:params:scim:schemas:extension:owned:2.0:User"
 SEALED = "urn:example:params:scim:schemas:extension:sealed:2.0:User"
+
+
+REGISTERED = "urn:example:params:scim:schemas:extension:registered:2.0:User"
+
+
+class Registered(Extension):
+    __schema__ = URN(REGISTERED)
+
+    code: Annotated[str | None, Uniqueness.server, CaseExact.true] = None
 
 
 class Sealed(Extension):
@@ -822,6 +837,78 @@ def test_a_unique_value_hidden_from_clients_is_refused():
     )
 
     assert error_ids(mapping) == ["scim2_django.E012"]
+
+
+def keyed_mapping(user_name="keyed", code=None):
+    """Return a mapping of the keyed records, whose unique attributes map to the given fields."""
+    attributes = {"id": "id", "userName": user_name}
+    if code is not None:
+        attributes[f"{REGISTERED}:code"] = code
+
+    return ResourceMapping(User[Registered], Keyed, attributes)
+
+
+@pytest.mark.parametrize(
+    "field", ["code", "together", "constrained", "keyed"], ids=lambda field: field
+)
+def test_a_case_exact_unique_value_needs_a_unique_constraint(field):
+    """The field itself, or the comparison key of the field, is unique in the database."""
+    assert error_ids(keyed_mapping(code=field)) == []
+
+
+@pytest.mark.parametrize(
+    "field", ["conditional", "loose"], ids=["conditional", "no constraint"]
+)
+def test_a_case_exact_unique_value_without_unique_constraint_is_refused(field):
+    """A constraint with a condition lets two resources share a value."""
+    (error,) = keyed_mapping(code=field).check()
+
+    assert error.id == "scim2_django.E013"
+    assert f"a unique constraint on tests.Keyed.{field}" in error.msg
+
+
+@pytest.mark.parametrize("field", ["code", "user_name"], ids=["unique", "key"])
+def test_a_unique_value_ignoring_the_case_needs_a_unique_comparison_key(field):
+    """A unique field tells Alice from alice, and so does a comparison key without unique constraint."""
+    (error,) = keyed_mapping(user_name=field).check()
+
+    assert error.id == "scim2_django.E013"
+    assert f"a unique GeneratedField of ComparisonKey({field!r})" in error.msg
+
+
+def test_a_unique_value_the_storage_only_reads_needs_no_constraint():
+    """The application writing the value keeps it unique."""
+    mapping = keyed_mapping(code=Attribute("loose", writable=False))
+
+    assert error_ids(mapping) == []
+
+
+def test_unique_entries_need_a_unique_constraint():
+    """The tags of a user are no unique aliases."""
+    mapping = ResourceMapping(
+        Mailbox,
+        TaggedUser,
+        {"id": "id", "aliases": Many("tags", "value")},
+    )
+
+    assert error_ids(mapping) == ["scim2_django.E013"]
+
+
+@pytest.mark.django_db
+def test_a_silenced_error_lets_the_storage_run(settings):
+    """A project holding the values in a constraint the check cannot see silences the error."""
+    settings.SILENCED_SYSTEM_CHECKS = []
+    mapping = keyed_mapping(code="loose")
+    storage = DjangoStorage({"User": mapping})
+    users = ResourceType.from_resource(User[Registered])
+
+    with pytest.raises(
+        ImproperlyConfigured, match="unique constraint on tests.Keyed.loose"
+    ):
+        storage.search([users], SearchRequest())
+
+    settings.SILENCED_SYSTEM_CHECKS = ["scim2_django.E013"]
+    assert storage.search([users], SearchRequest()).total == 0
 
 
 def test_a_mapping_with_another_error_is_not_told_about_its_unwritten_fields():

@@ -1,5 +1,9 @@
+import importlib
+
 import pytest
+from django.apps import apps
 from django.core.management import call_command
+from django.db import connection
 
 SCIM_JSON = "application/scim+json"
 ENTERPRISE_SCHEMA = "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"
@@ -131,3 +135,31 @@ def test_the_migrations_of_the_example_follow_its_models(settings):
     settings.MIGRATION_MODULES = {}
 
     call_command("makemigrations", "examples", "--check", "--dry-run")
+
+
+@pytest.mark.django_db(transaction=True)
+def test_the_example_migration_refuses_a_user_name_in_another_case(client):
+    """The constraint the example puts on the users of django.contrib.auth ignores the case of their names, and the 409 does not tell the name."""
+    migration = importlib.import_module("examples.migrations.0004_username_key")
+    user = {"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"]}
+    with connection.schema_editor() as schema_editor:
+        migration.add_username_key(apps, schema_editor)
+
+    try:
+        response = client.post(
+            "/accounts/scim/v2/Users",
+            user | {"userName": "bjensen"},
+            content_type=SCIM_JSON,
+        )
+        assert response.status_code == 201
+
+        response = client.post(
+            "/accounts/scim/v2/Users",
+            user | {"userName": "BJensen"},
+            content_type=SCIM_JSON,
+        )
+        assert response.status_code == 409
+        assert "BJensen" not in response.json()["detail"]
+    finally:
+        with connection.schema_editor() as schema_editor:
+            migration.remove_username_key(apps, schema_editor)

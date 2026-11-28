@@ -18,3 +18,4 @@ INSTALLED_APPS = [
 DATABASES = {
     "default": {"ENGINE": "django.db.backends.sqlite3", "NAME": "db.sqlite3"},
 }
+SILENCED_SYSTEM_CHECKS = ["scim2_django.E013"]

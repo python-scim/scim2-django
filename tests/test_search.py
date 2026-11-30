@@ -22,8 +22,8 @@ from scim2_server.testing import SEARCH_USERS
 from scim2_django.storage import Computed
 from scim2_django.storage import Many
 from scim2_django.storage.comparison import _comparator
-from scim2_django.storage.comparison import _vendor
 from scim2_django.storage.conversion import _to_scim
+from scim2_django.storage.key import _vendor
 from scim2_django.storage.query import _search
 
 from .mappings import ENTERPRISE

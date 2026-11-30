@@ -9,7 +9,6 @@ from .mappings import hashed_password
 from .mappings import mailboxes_mapping
 from .mappings import prefixed
 from .mappings import users_mapping
-from .models import SharedMailboxRecord
 
 pytestmark = pytest.mark.django_db
 
@@ -32,7 +31,6 @@ class TestDjangoStorageWithMailboxes(ScimStorageContract):
             "User": users_mapping(),
             "Group": groups_mapping(),
             "Mailbox": mailboxes_mapping(),
-            "SharedMailbox": mailboxes_mapping(SharedMailboxRecord),
         }
         return DjangoStorage(mappings, provider)
 

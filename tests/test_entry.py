@@ -191,17 +191,14 @@ def test_a_sort_on_a_constant_orders_the_users_without_entry_apart(
     ]
 
 
-def refuse_work(binding, value):
-    if value.lower() == "work":
-        raise ValueError("The policy cannot prepare this string")
-
-    return value.lower()
+def refuse_strings(binding, value):
+    raise ValueError("The policy cannot prepare this string")
 
 
 @pytest.mark.filterwarnings("ignore:The .* storage cannot compare")
 def test_a_constant_the_policy_cannot_prepare_sorts_as_no_value():
     server = Server(
-        policy=ScimPolicy(comparison_key=refuse_work),
+        policy=ScimPolicy(comparison_key=refuse_strings),
         mappings={"User": users_mapping({"emails": EMAILS})},
     )
     create(server, "a", [work("alice@example.com")])

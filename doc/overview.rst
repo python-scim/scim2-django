@@ -32,6 +32,12 @@ The models need a primary key unique across the accounts and the teams, here a U
 :rfc:`RFC 7643 §3.1 <7643#section-3.1>`, two resources never share an ``id``, even of different
 types.
 
+The login becomes the ``userName`` of the users, which is unique whatever its case
+(:rfc:`RFC 7643 §4.1.1 <7643#section-4.1.1>`). ``login_key`` holds the login in the form the
+storage compares it, built by :class:`~scim2_django.storage.ComparisonKey`. Its unique constraint
+refuses ``BJensen`` next to ``bjensen``, even when two requests arrive at the same time. Without
+it, ``manage.py check`` reports ``scim2_django.E013``.
+
 Four more fields serve SCIM, and the models can do without them:
 
 - a field for the identifier the identity provider gives, here ``external_id``;

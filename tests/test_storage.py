@@ -19,33 +19,30 @@ from scim2_models import ScimProvider
 from scim2_models import SearchRequest
 from scim2_models import UniquenessException
 from scim2_models import User
-from scim2_server.testing import MAILBOX_TYPES
+from scim2_server.testing import MAILBOX_TYPE
 from scim2_server.testing import Mailbox
 from scim2_server.utils import load_default_provider
 from scim2_server.utils import load_default_service_provider_config
 
 from scim2_django import ScimSite
 from scim2_django.storage import DjangoStorage
+from scim2_django.storage import Many
 from scim2_django.storage import ResourceMapping
-from scim2_django.storage.comparison import _vendor
-from scim2_django.storage.storage import _same_rows
+from scim2_django.storage.key import _vendor
 
 from .mappings import groups_mapping
 from .mappings import mailboxes_mapping
 from .mappings import users_mapping
 from .models import AliasRecord
 from .models import BadgeRecord
+from .models import Deferred
 from .models import EmailRecord
 from .models import Locker
 from .models import LogRecord
 from .models import MailboxRecord
-from .models import MailboxView
-from .models import OfficeRecord
 from .models import PassRecord
 from .models import Person
 from .models import ProxyMailboxRecord
-from .models import RoomRecord
-from .models import SharedMailboxRecord
 from .models import UserRecord
 from .models import Volunteer
 from .test_mapping import OWNED
@@ -57,12 +54,9 @@ SCIM_JSON = "application/scim+json"
 NOW = datetime.datetime(2026, 11, 20, 8, 0, tzinfo=datetime.UTC)
 
 
-def strict_key(binding, value):
-    """Fold the case, and refuse the strings holding an exclamation mark."""
-    if "!" in value:
-        raise ValueError("'!' cannot be compared")
-
-    return value if binding.case_exact else value.casefold()
+def refuse_strings(binding, value):
+    """Refuse to compare any string."""
+    raise ValueError("The policy cannot compare this string")
 
 
 class Server:
@@ -145,28 +139,6 @@ def test_a_write_since_the_record_was_read_is_refused():
         server.storage.delete(server.users, user.id, expected_version=user.meta.version)
 
     assert UserRecord.objects.filter(user_name="bjensen").exists()
-
-
-class Racing(DjangoStorage):
-    """A storage whose first uniqueness check of each write misses a value taken in the meantime."""
-
-    checks = 0
-
-    def _check_uniqueness(self, mapping, resource, stored, record):
-        self.checks += 1
-        if self.checks % 2 == 0:
-            super()._check_uniqueness(mapping, resource, stored, record)
-
-
-def test_a_unique_value_taken_in_the_meantime_is_refused():
-    """The database refuses the value, and the storage tells the client why."""
-    server = Server(Racing)
-    server.create_user("bjensen")
-
-    with pytest.raises(UniquenessException):
-        server.create_user("BJENSEN")
-
-    assert UserRecord.objects.count() == 1
 
 
 @pytest.mark.parametrize(
@@ -321,7 +293,7 @@ def test_a_member_of_another_type_is_refused(server):
 
 @pytest.mark.filterwarnings("ignore:The .* storage cannot compare")
 def test_a_type_the_policy_cannot_compare_is_refused():
-    server = Server(policy=ScimPolicy(comparison_key=strict_key))
+    server = Server(policy=ScimPolicy(comparison_key=refuse_strings))
     user = server.create_user("bjensen")
 
     with pytest.raises(InvalidValueException, match="not of type 'User!'"):
@@ -337,24 +309,6 @@ def test_a_group_resource_type_without_provider():
 
     assert type(group) is Group
     assert group.members is None
-
-
-def test_a_unique_value_written_by_another_application_can_stay(server):
-    """A user whose name differs from another one by its case only can still be changed, along with the case of its name."""
-    if _vendor(connection) == "mariadb":
-        pytest.skip("The unique index of MariaDB ignores the case, as the column does")
-
-    server.create_user("alice")
-    record = UserRecord.objects.create(
-        user_name="Alice", created=NOW, last_modified=NOW
-    )
-    other = server.storage.get(server.users, str(record.pk))
-    other.display_name = "Other Alice"
-
-    assert server.storage.update(server.users, other).display_name == "Other Alice"
-
-    other.user_name = "ALICE"
-    assert server.storage.update(server.users, other).user_name == "ALICE"
 
 
 def test_a_new_resource_cannot_take_a_value_by_giving_the_identifier_of_its_holder(
@@ -427,19 +381,6 @@ def test_a_resource_is_found_by_the_exact_text_of_its_identifier(server, text):
 
     with pytest.raises(InvalidValueException):
         server.create_group([{"value": value, "type": "Group"}])
-
-
-def test_a_value_a_unique_index_refuses_is_not_unique():
-    """The serial number is unique in the database, although SCIM lets two users share an externalId."""
-    server = Server(mappings={"User": users_mapping({"externalId": "serial"})})
-    server.storage.create(
-        server.users, server.user_model(user_name="a", external_id="1")
-    )
-
-    with pytest.raises(UniquenessException):
-        server.storage.create(
-            server.users, server.user_model(user_name="b", external_id="1")
-        )
 
 
 def test_a_value_the_collation_of_a_unique_column_ignores_is_not_unique(server):
@@ -566,86 +507,105 @@ def test_a_value_never_returned_cannot_be_searched(search_request, error):
         storage.search([lockers], search_request)
 
 
-def owners_mapping(record):
-    """Return a mapping of the mailboxes whose owner is in the field of their display name."""
-    return ResourceMapping(
+def mailbox_storage(**mappings):
+    """Return a storage of the mailboxes, and of other resource types of the schema of the mailboxes."""
+    resource_types = [MAILBOX_TYPE] + [
+        ResourceType(
+            id=name,
+            name=name,
+            endpoint=f"/{name}",
+            schema_=MAILBOX_TYPE.schema_,
+        )
+        for name in mappings
+    ]
+    provider = ScimProvider(models=[Mailbox], resource_types=resource_types)
+    mappings = {"Mailbox": mailboxes_mapping()} | mappings
+    return DjangoStorage(mappings, provider), resource_types
+
+
+def test_resource_types_sharing_a_table_share_its_unique_values():
+    """The unique constraint of the owner holds the mailboxes of both types, as they are the same records."""
+    storage, (mailboxes, shared) = mailbox_storage(
+        Shared=mailboxes_mapping(ProxyMailboxRecord)
+    )
+    storage.create(mailboxes, Mailbox(owner={"value": "bjensen"}))
+
+    with pytest.raises(UniquenessException) as conflict:
+        storage.create(shared, Mailbox(owner={"value": "BJensen"}))
+    assert conflict.value.detail == "Uniqueness conflict with attribute owner.value"
+
+
+def test_a_unique_value_of_a_case_exact_attribute_tells_the_attribute():
+    """The constraint holding the aliases is on their field itself."""
+    storage, (mailboxes,) = mailbox_storage()
+    storage.create(mailboxes, Mailbox(aliases=["babs"]))
+
+    with pytest.raises(UniquenessException) as conflict:
+        storage.create(mailboxes, Mailbox(aliases=["babs"]))
+    assert conflict.value.detail == "Uniqueness conflict with attribute aliases"
+
+
+def test_a_key_name_of_several_tables_does_not_tell_the_attribute():
+    """MariaDB tells the name of the key only, which the aliases and the addresses share."""
+    mapping = ResourceMapping(
         Mailbox,
-        record,
+        MailboxRecord,
         {
             "id": "id",
-            "owner.value": "display_name",
+            "addresses": Many("lists", {"value": "value"}),
+            "aliases": Many("aliases", "value"),
             "meta.created": "created",
             "meta.lastModified": "last_modified",
         },
-        version="version",
+    )
+    storage = DjangoStorage({"Mailbox": mapping})
+    storage.create(MAILBOX_TYPE, Mailbox(aliases=["babs"]))
+
+    with pytest.raises(UniquenessException) as conflict:
+        storage.create(MAILBOX_TYPE, Mailbox(aliases=["babs"]))
+
+    if _vendor(connection) == "mariadb":
+        assert conflict.value.detail == UniquenessException().detail
+    else:
+        assert conflict.value.detail == "Uniqueness conflict with attribute aliases"
+
+
+def test_a_constraint_holding_no_attribute_does_not_tell_the_value():
+    """The serial number is unique in the database only, and the message of the database is not relayed."""
+    server = Server(mappings={"User": users_mapping({"externalId": "serial"})})
+    server.storage.create(
+        server.users, server.user_model(user_name="a", external_id="S-42")
     )
 
-
-def mailbox_storage(owners):
-    """Return a storage of the mailboxes, whose shared mailboxes are read by a mapping of the owners."""
-    provider = ScimProvider(models=[Mailbox], resource_types=MAILBOX_TYPES)
-    mappings = {"Mailbox": mailboxes_mapping(), "SharedMailbox": owners}
-    return DjangoStorage(mappings, provider)
-
-
-SHARING_RECORDS = pytest.mark.parametrize(
-    "record",
-    [ProxyMailboxRecord, RoomRecord, MailboxView],
-    ids=["proxy", "multi-table", "same table"],
-)
+    with pytest.raises(UniquenessException) as conflict:
+        server.storage.create(
+            server.users, server.user_model(user_name="b", external_id="S-42")
+        )
+    assert conflict.value.detail == UniquenessException().detail
 
 
-@SHARING_RECORDS
-def test_a_record_another_resource_type_reads_does_not_clash_with_itself(record):
-    """The record holds the owner in another field for the shared mailboxes, as the same resource."""
-    mailboxes, shared_mailboxes = MAILBOX_TYPES
-    storage = mailbox_storage(owners_mapping(record))
-    shared = storage.create(shared_mailboxes, Mailbox(owner={"value": "bjensen"}))
-    mailbox = storage.get(mailboxes, shared.id)
-    mailbox.owner = {"value": "bjensen"}
+@pytest.mark.django_db(transaction=True)
+def test_a_unique_value_refused_when_the_operation_commits_raises_a_409():
+    """PostgreSQL checks a deferred unique constraint when the transaction commits."""
+    if _vendor(connection) != "postgresql":
+        pytest.skip("Only PostgreSQL defers the unique constraints")
 
-    updated = storage.update(mailboxes, mailbox)
+    mapping = ResourceMapping(
+        User,
+        Deferred,
+        {"id": "id", "userName": "user_name", "externalId": "external_id"},
+    )
+    server = Server(
+        mappings={"User": mapping, "Group": groups_mapping({"members": None})}
+    )
+    server.storage.create(
+        server.users, server.user_model(user_name="a", external_id="1")
+    )
 
-    assert updated.owner.value == "bjensen"
-    assert MailboxRecord.objects.get().owner == "bjensen"
-
-
-@SHARING_RECORDS
-def test_another_record_another_resource_type_reads_clashes(record):
-    """Only the written record is left out of the mappings reading its rows."""
-    mailboxes, shared_mailboxes = MAILBOX_TYPES
-    storage = mailbox_storage(owners_mapping(record))
-    storage.create(shared_mailboxes, Mailbox(owner={"value": "bjensen"}))
-    mailbox = storage.create(mailboxes, Mailbox(display_name="Babs"))
-    mailbox.owner = {"value": "bjensen"}
-
-    with pytest.raises(UniquenessException):
-        storage.update(mailboxes, mailbox)
-
-
-@pytest.mark.parametrize(
-    ("record", "other", "same"),
-    [
-        (MailboxRecord, ProxyMailboxRecord, True),
-        (RoomRecord, MailboxRecord, True),
-        (RoomRecord, OfficeRecord, True),
-        (MailboxView, MailboxRecord, True),
-        (MailboxRecord, SharedMailboxRecord, False),
-    ],
-    ids=["proxy", "multi-table", "siblings", "same table", "other table"],
-)
-def test_models_reading_the_same_rows(record, other, same):
-    """Two children of one model can share the row of their parent."""
-    assert _same_rows(record, other) is same
-    assert _same_rows(other, record) is same
-
-
-def test_a_unique_value_another_resource_type_holds_can_stay():
-    """A mailbox keeps the owner that another application gave a shared mailbox too."""
-    mailboxes, _ = MAILBOX_TYPES
-    storage = mailbox_storage(mailboxes_mapping(SharedMailboxRecord))
-    mailbox = storage.create(mailboxes, Mailbox(owner={"value": "bjensen"}))
-    SharedMailboxRecord.objects.create(owner="bjensen", created=NOW, last_modified=NOW)
-    mailbox.display_name = "Babs"
-
-    assert storage.update(mailboxes, mailbox).display_name == "Babs"
+    with pytest.raises(UniquenessException) as conflict:
+        with server.storage.operation():
+            server.storage.create(
+                server.users, server.user_model(user_name="b", external_id="1")
+            )
+    assert conflict.value.detail == UniquenessException().detail
+    assert Deferred.objects.count() == 1

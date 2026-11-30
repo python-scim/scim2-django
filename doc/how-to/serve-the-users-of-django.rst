@@ -63,6 +63,50 @@ A user model whose primary key is a UUID can do without the prefix:
 Choose the prefix before connecting the first identity provider. The identity providers keep the
 ``id`` of each resource, and changing the prefix changes every ``id``.
 
+Refuse a user name in another case
+----------------------------------
+
+Per :rfc:`RFC 7643 §4.1.1 <7643#section-4.1.1>`, ``userName`` ignores the case: ``bjensen`` and
+``BJensen`` are the same user name. The ``username`` field of
+:class:`~django.contrib.auth.models.User` is unique, but tells the case apart on PostgreSQL and
+SQLite. ``manage.py check`` reports it with ``scim2_django.E013``.
+
+A user model of the project holds its user names in a unique
+:class:`~django.db.models.GeneratedField` of :class:`~scim2_django.storage.ComparisonKey`:
+
+.. code-block:: python
+
+   from django.contrib.auth.models import AbstractUser
+   from django.db import models
+
+   from scim2_django.storage import ComparisonKey
+
+
+   class Member(AbstractUser):
+       username_key = models.GeneratedField(
+           expression=ComparisonKey("username"),
+           output_field=models.TextField(),
+           db_persist=True,
+           unique=True,
+       )
+
+The user model of :mod:`django.contrib.auth` cannot get a field. Add the constraint to its table
+in a migration of the project:
+
+.. literalinclude:: ../../examples/migrations/0004_username_key.py
+   :language: python
+
+``manage.py check`` does not see this constraint, so silence the error in the settings. The
+setting silences it for every mapping of the project:
+
+.. literalinclude:: ../../examples/settings.py
+   :language: python
+   :start-at: SILENCED_SYSTEM_CHECKS
+
+MariaDB cannot index an expression, so the migration creates nothing there: the default collation
+of MariaDB already ignores the case. A user name taken in another case gets a ``409`` that does
+not tell the attribute.
+
 Add a model beside the users and the groups
 -------------------------------------------
 

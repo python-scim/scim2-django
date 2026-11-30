@@ -10,7 +10,6 @@ from django.db.models import Func
 from django.db.models import Q
 from django.db.models import TextField
 from django.db.models import Value
-from django.db.models.functions import Collate
 from django.db.models.functions import Length
 from django.db.models.functions import Lower
 from django.db.models.functions import StrIndex
@@ -25,6 +24,9 @@ from scim2_models import ScimPolicy
 from scim2_models import default_comparison_key
 from scim2_models.path import CompareOperator
 
+from .key import _mariadb_exact
+from .key import _mariadb_form
+from .key import _postgresql_form
 from .mapping import ResourceMapping
 from .mapping import _Column
 
@@ -84,14 +86,15 @@ class _Comparator:
 class _Collator(_Comparator):
     """Compare strings in the same form on both sides, ordered by code point as scim2-models orders them.
 
-    form builds that form from a string expression. The value is normalized
+    form builds that form from a string expression, and whether the
+    attribute ignores the case. The value is normalized
     to NFC in Python, as the stored strings usually are.
     """
 
     def __init__(
         self,
         policy: ScimPolicy,
-        form: Callable[[_Column, Any], Any],
+        form: Callable[[Any, bool], Any],
         exact: Callable[[Any], Any],
     ) -> None:
         super().__init__(policy)
@@ -104,60 +107,16 @@ class _Collator(_Comparator):
 
     def column(self, column: _Column) -> Any:
         """Return a string column in the form it is compared under."""
-        return self.form(column, column.compared)
+        return self.form(column.compared, column.casefolded)
 
     def operand(self, column: _Column, value: str) -> Any:
         """Return a string normalized to NFC, in the form it is compared under."""
         normalized = unicodedata.normalize("NFC", value)
-        return self.form(column, Value(normalized, output_field=TextField()))
-
-
-def _postgresql_form(column: _Column, expression: Any) -> Any:
-    """Return a string expression of PostgreSQL normalized to NFC, lowered if the column ignores the case, under the C collation.
-
-    The lower() of PostgreSQL follows the locale of the database, so the
-    comparison approaches the default comparison key without reaching it. The
-    C collation orders the strings by code point.
-    """
-    normalized = _normalize(expression)
-    if column.casefolded:
-        normalized = _normalize(Lower(normalized))
-
-    return Collate(normalized, "C")
-
-
-def _mariadb_form(column: _Column, expression: Any) -> Any:
-    """Return a string expression of MariaDB in UTF-8, lowered if the column ignores the case, under the binary collation.
-
-    The comparison does not depend on the collation of the column. MariaDB
-    cannot normalize a string to NFC, so a stored string in another form does
-    not match its NFC form. lower() follows the case tables of Unicode under
-    an uca1400 collation only. The collations without padding keep the
-    trailing spaces.
-    """
-    if not column.casefolded:
-        return _mariadb_exact(expression)
-
-    lowered = Lower(Collate(_utf8mb4(expression), "utf8mb4_uca1400_nopad_as_cs"))
-    return Collate(lowered, "utf8mb4_nopad_bin")
-
-
-def _mariadb_exact(expression: Any) -> Any:
-    """Return a string expression of MariaDB in UTF-8, under the binary collation without padding."""
-    return Collate(_utf8mb4(expression), "utf8mb4_nopad_bin")
+        return self.form(Value(normalized, output_field=TextField()), column.casefolded)
 
 
 def _as_is(expression: Any) -> Any:
     return expression
-
-
-def _normalize(expression: Any) -> Func:
-    """Return the NFC form of a string expression, in PostgreSQL."""
-    return Func(
-        expression,
-        template="normalize(%(expressions)s, NFC)",
-        output_field=TextField(),
-    )
 
 
 class _KeyFunction(_Comparator):
@@ -237,39 +196,11 @@ class _KeyFunction(_Comparator):
         return Q(Exact(Substr(left, start), right))
 
 
-_MARIADB_VERSION = (10, 10)
-"""The first version of MariaDB with the uca1400 collations."""
-
-_FORMS: dict[str, tuple[Callable[[_Column, Any], Any], Callable[[Any], Any]]] = {
+_COLLATORS: dict[str, tuple[Callable[[Any, bool], Any], Callable[[Any], Any]]] = {
     "postgresql": (_postgresql_form, _as_is),
     "mariadb": (_mariadb_form, _mariadb_exact),
 }
 """How each database that approaches the default comparison key writes a string to compare it, and an identifier, by vendor."""
-
-
-def _utf8mb4(expression: Any) -> Func:
-    """Convert a string expression to utf8mb4 in MariaDB. The column may use another character set."""
-    return Func(
-        expression,
-        template="CONVERT(%(expressions)s USING utf8mb4)",
-        output_field=TextField(),
-    )
-
-
-def _vendor(connection: Any) -> str:
-    """Return the name of the database of a connection, telling MariaDB apart from MySQL.
-
-    MariaDB before 10.10 lacks the uca1400 collations, so it is named mysql,
-    as a backend that does not tell whether it runs MariaDB.
-    """
-    if (
-        connection.vendor == "mysql"
-        and getattr(connection, "mysql_is_mariadb", False)
-        and connection.mysql_version >= _MARIADB_VERSION
-    ):
-        return "mariadb"
-
-    return str(connection.vendor)
 
 
 def _comparator(
@@ -279,7 +210,7 @@ def _comparator(
     if vendor == "sqlite":
         return _KeyFunction(policy, mappings)
 
-    if vendor in _FORMS:
+    if vendor in _COLLATORS:
         if policy.comparison_key is not default_comparison_key:
             warnings.warn(
                 f"The {vendor} storage cannot compare strings with the comparison "
@@ -287,7 +218,7 @@ def _comparator(
                 stacklevel=2,
             )
 
-        return _Collator(policy, *_FORMS[vendor])
+        return _Collator(policy, *_COLLATORS[vendor])
 
     warnings.warn(
         f"The {vendor} storage compares strings with lower() and the collation "

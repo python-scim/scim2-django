@@ -1,5 +1,7 @@
 import datetime
+import re
 import threading
+from collections.abc import Iterable
 from collections.abc import Iterator
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -10,7 +12,6 @@ from django.core.exceptions import ImproperlyConfigured
 from django.db import DEFAULT_DB_ALIAS
 from django.db import IntegrityError
 from django.db import connections
-from django.db import models
 from django.db import transaction
 from django.db.models import F
 from django.db.models import ProtectedError
@@ -33,26 +34,27 @@ from scim2_server.mapping import Collection
 from scim2_server.mapping.conversion import assign_links
 from scim2_server.mapping.conversion import check_storable
 from scim2_server.mapping.conversion import link_entries
-from scim2_server.mapping.filters import holds_any
 from scim2_server.storage import ScimStorage
 from scim2_server.storage import SearchPage
-from scim2_server.storage import unique_values
+from scim2_server.storage import uniqueness_conflict
 
 from .comparison import _Comparator
 from .comparison import _comparator
-from .comparison import _vendor
 from .conversion import _from_scim
 from .conversion import _to_scim
 from .conversion import _write_collections
+from .key import _vendor
 from .mapping import ResourceMapping
 from .mapping import _as_stored
-from .query import _Predicates
 from .query import _root_search
 from .query import _search
 from .query import _with_ids
 
 _DUPLICATE_ENTRY = 1062
 """The code of MariaDB for a value a unique index already holds."""
+
+_SQLITE_UNIQUE = r"UNIQUE constraint failed: (?P<table>\w+)\.(?P<column>\w+)"
+"""The message of SQLite for a value a unique constraint of one column already holds."""
 
 _MISSING_REFERENCES = (1216, 1217, 1451, 1452)
 """The codes of MariaDB for a foreign key refusing a change, with or without the details of the other table."""
@@ -102,11 +104,12 @@ class DjangoStorage(ScimStorage):
     ``primary`` of the lone entry of an :class:`Entry` is the exception: it
     accepts any value, and reads back as the primary one.
 
-    A unique value another resource holds raises
-    :class:`~scim2_models.UniquenessException`, in any resource type whose
-    schema has the attribute. This holds for sub-attributes too, such as
-    ``emails.value``. Two concurrent writes can take the same value, unless
-    a unique index of the database refuses it.
+    The unique constraints of the database refuse a unique value that another
+    resource holds, even under concurrent writes. The storage turns their
+    refusal into :class:`~scim2_models.UniquenessException`, telling the
+    attribute but not the value. The ``manage.py check`` command tells which
+    constraints the mappings need. The uniqueness holds within a resource
+    type, or within the resource types sharing a table.
 
     The storage searches one resource type, or several at the root of the
     server as one collection. It pages by index, or with cursors that give
@@ -127,7 +130,9 @@ class DjangoStorage(ScimStorage):
     On MariaDB, the unique index of a field follows the collation of its
     column: a collation ignoring the accents refuses two values that the
     storage tells apart, so the write raises
-    :class:`~scim2_models.UniquenessException`. With Django 5.2, set
+    :class:`~scim2_models.UniquenessException`. The field of a unique case
+    exact attribute needs a collation telling the case apart, such as
+    ``db_collation="utf8mb4_bin"``. With Django 5.2, set
     ``"charset": "utf8mb4"`` in the :setting:`OPTIONS <DATABASE-OPTIONS>` of
     the database, so that the strings keep their characters of four bytes.
 
@@ -178,6 +183,9 @@ class DjangoStorage(ScimStorage):
             with transaction.atomic(using=self.using):
                 yield
         except IntegrityError as error:
+            if _is_duplicate(error):
+                raise self._conflict(error, self.mappings.values()) from error
+
             if _is_missing_reference(error):
                 raise _referenced() from error
 
@@ -285,7 +293,6 @@ class DjangoStorage(ScimStorage):
         mapping = self._mapping(resource_type)
         with transaction.atomic(using=self.using):
             check_storable(mapping, resource, None)
-            self._check_uniqueness(mapping, resource, None, None)
             links = self._links(mapping, resource)
             record = mapping.record()
             now = _now()
@@ -317,7 +324,6 @@ class DjangoStorage(ScimStorage):
             stored = self._to_scim(resource_type, record)
             self._check_version(stored, expected_version)
             check_storable(mapping, resource, stored)
-            self._check_uniqueness(mapping, resource, stored, record)
             links = self._links(mapping, resource)
             self._count_write(mapping, record)
             now = _now()
@@ -555,11 +561,7 @@ class DjangoStorage(ScimStorage):
     ) -> None:
         """Save a record and its collections, at the date now. stored is the stored resource, None for a new one.
 
-        On an integrity error, the uniqueness is checked again, so that a
-        unique value taken in the meantime raises a 409. So does a value a
-        unique index of the database refuses, although the storage would
-        accept it, such as a value differing from another by its accents
-        under a collation ignoring them.
+        A value a unique constraint refuses raises a 409.
         """
         try:
             with transaction.atomic(using=self.using):
@@ -570,61 +572,69 @@ class DjangoStorage(ScimStorage):
         except (ProtectedError, RestrictedError) as error:
             raise _referenced() from error
         except IntegrityError as error:
-            self._check_uniqueness(
-                mapping, resource, stored, None if stored is None else record
-            )
             if _is_duplicate(error):
-                raise UniquenessException from error
+                raise self._conflict(error, [mapping]) from error
 
             if _is_missing_reference(error):
                 raise _referenced() from error
 
             raise
 
-    def _check_uniqueness(
-        self,
-        mapping: ResourceMapping,
-        resource: Resource[Any],
-        stored: Resource[Any] | None,
-        record: Any,
-    ) -> None:
-        """Refuse a resource with a unique value another resource already has.
+    def _conflict(
+        self, error: IntegrityError, mappings: Iterable[ResourceMapping]
+    ) -> UniquenessException:
+        """Return the 409 of a value a unique constraint refuses, telling the attribute the constraint holds.
 
-        A value the stored resource already holds is not checked, so that
-        values another application wrote can stay as they are. A missing value
-        never clashes, as a SQL NULL does not.
+        The message of the database is never told, as it holds the value. A
+        constraint holding no attribute of the mappings, or several columns,
+        gives a 409 without attribute.
         """
-        held = {} if stored is None else unique_values(stored, self._policy)
-        for urn, pairs in unique_values(resource, self._policy).items():
-            kept = [key for _, key in held.get(urn, [])]
-            values = [
-                value for value, key in pairs if key is not None and key not in kept
-            ]
-            if values:
-                self._check_values(mapping, urn, values, record)
+        targets: dict[tuple[str, str], Any] = {}
+        for mapping in mappings:
+            targets |= mapping._unique_targets()
 
-    def _check_values(
-        self, mapping: ResourceMapping, urn: str, values: list[Any], record: Any
-    ) -> None:
-        """Refuse values of an attribute that another resource holds.
+        tables = {table for table, _ in targets}
+        binding = targets.get(self._violated(error, tables))  # type: ignore[arg-type]
+        return (
+            UniquenessException() if binding is None else uniqueness_conflict(binding)
+        )
 
-        Per RFC 7643 erratum 8279, the values are looked for in every mapping
-        whose schema has the attribute. The written record is left out of the
-        mappings whose records are its own, such as those of a proxy model.
+    def _violated(
+        self, error: IntegrityError, tables: set[str]
+    ) -> tuple[str, str] | None:
+        """Return the table and the column of the unique constraint an error tells, when it holds one column.
+
+        PostgreSQL tells the table and the constraint. SQLite tells the
+        columns. MariaDB tells the name of the key only, which is looked for
+        in the tables of the mappings: a name found in several tables tells
+        nothing.
         """
-        conditions = _Predicates(self._comparator())
-        for other in self.mappings.values():
-            binding = other._unique_attributes().get(urn)
-            if binding is None:
-                continue
+        cause: Any = error.__cause__
+        diagnostic = getattr(cause, "diag", None)
+        if diagnostic is not None:
+            return self._key_column(diagnostic.table_name, diagnostic.constraint_name)
 
-            others = other.record._default_manager.using(self.using)
-            if record is not None and _same_rows(mapping.record, other.record):
-                others = others.exclude(pk=record.pk)
+        if getattr(cause, "sqlite_errorname", None) is not None:
+            found = re.fullmatch(_SQLITE_UNIQUE, str(cause))
+            return None if found is None else (found["table"], found["column"])
 
-            taken = holds_any(other, conditions, self._policy, binding, values)
-            if others.filter(taken).exists():
-                raise UniquenessException
+        key = str(cause.args[-1]).rpartition(" for key '")[2].removesuffix("'")
+        name = key.rpartition(".")[2]
+        held = {self._key_column(table, name) for table in tables} - {None}
+        return held.pop() if len(held) == 1 else None
+
+    def _key_column(self, table: str, name: str) -> tuple[str, str] | None:
+        """Return the table and the column of a unique constraint of one column, by its name."""
+        connection = connections[self.using]
+        with connection.cursor() as cursor:
+            constraints = connection.introspection.get_constraints(cursor, table)
+
+        constraint = constraints.get(name)
+        if constraint is None or not constraint["unique"]:
+            return None
+
+        columns = constraint["columns"]
+        return (table, columns[0]) if len(columns) == 1 else None
 
     def _links(
         self, mapping: ResourceMapping, resource: Resource[Any]
@@ -656,19 +666,6 @@ class DjangoStorage(ScimStorage):
             records = records.annotate(**{target_id.key: target_id.expression})
 
         return list(records)
-
-
-def _same_rows(record: type[models.Model], other: type[models.Model]) -> bool:
-    """Tell whether two models read the same rows, as proxy models, models of multi-table inheritance or models of one table do."""
-    return _root_table(record) == _root_table(other)
-
-
-def _root_table(model: type[models.Model]) -> str:
-    """Return the table of the model at the root of the multi-table inheritance of a model."""
-    concrete = cast(type[models.Model], model._meta.concrete_model)
-    parents = concrete._meta.get_parent_list()
-    root = parents[-1] if parents else concrete
-    return root._meta.db_table
 
 
 def _is_duplicate(error: IntegrityError) -> bool:
